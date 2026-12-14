@@ -30,6 +30,11 @@ line, once for upstream.
 - **Package Camera:** event states are copied from the camera after the
   write, not from the copy read before it.
 
+Also merged: the Controller dialog's **Create in folder** menu and **Last
+result** line (changing only those doesn't restart the controller), and a
+clearer message when the Protect address answers with a web page instead of
+Protect ("No Protect answered at ...").
+
 ## [3.14.4] - Gate: no stale-read races, no pulse mid-move
 
 - **Per-door lock.** A door is updated from four threads: commands, the
