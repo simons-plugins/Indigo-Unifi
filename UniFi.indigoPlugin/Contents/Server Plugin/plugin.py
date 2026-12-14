@@ -3526,6 +3526,18 @@ class Plugin(indigo.PluginBase):
                 "last_stats_at":        0,
                 "last_sanity_at":       0,
                 "websockets":           [],
+                # {cam_id: {event_id}} - every active plain-motion and
+                # smart-detect event per camera, for the "smart detections
+                # count as motion" setting. Written by the official events
+                # WS thread, the private fast-path WS thread and (on a feed
+                # drop) the polling thread, so guarded by motion_lock.
+                "motion_sources":       {},
+                # cam_ids whose Motion was turned on by a smart detection (or
+                # whose off was withheld because of the setting): they are
+                # owed an off when their last event ends, even if the
+                # setting was unticked meanwhile. Same lock.
+                "smart_motion_cams":    set(),
+                "motion_lock":          threading.Lock(),
             }
 
             # ---- Network API ----
@@ -4070,6 +4082,11 @@ class Plugin(indigo.PluginBase):
             except Exception:
                 pass
         controller.pop("retries", None)
+        # (drive controllers have no motion tracking)
+        if "motion_lock" in controller:
+            with controller["motion_lock"]:
+                controller["motion_sources"].clear()
+                controller["smart_motion_cams"].clear()
         dev = controller["device"]
         try:
             self._apply_device_states(dev, [
@@ -5187,6 +5204,11 @@ class Plugin(indigo.PluginBase):
                 continue  # no change - don't even build a list every 5s for nothing
             states = [{"key": "eventFeedLive", "value": is_live}]
             if not is_live:
+                # Stale event ids must not hold Motion on, or suppress the
+                # next trigger, once the feed is back.
+                with controller["motion_lock"]:
+                    controller["motion_sources"].pop(cam_id, None)
+                    controller["smart_motion_cams"].discard(cam_id)
                 for key in live_driven_keys:
                     states.append({"key": key, "value": False})
                 # onOffState mirrors motionDetected's Detected/Clear
@@ -5605,6 +5627,58 @@ class Plugin(indigo.PluginBase):
             if self._debug:
                 self.logger.debug(f"Protect devices WS handler error: {e}")
 
+    def _smart_detect_as_motion_enabled(self, controller):
+        """Fresh read of the controller device's smartDetectAsMotion setting
+        (controller["device"] is a startup snapshot, so look it up again).
+        A failed lookup is treated as off - never raised - and logged once
+        at debug until a lookup succeeds again."""
+        try:
+            cdev = indigo.devices[controller["device"].id]
+            on = bool(cdev.pluginProps.get("smartDetectAsMotion", False))
+            controller["smart_motion_lookup_failed"] = False
+            return on
+        except Exception as e:
+            if self._debug and not controller.get("smart_motion_lookup_failed"):
+                self.logger.debug(f"smartDetectAsMotion lookup failed, treating as off: {e}")
+            controller["smart_motion_lookup_failed"] = True
+            return False
+
+    def _motion_source_add(self, controller, cam_id, event_id):
+        """Record an active event on a camera. Returns True if another event
+        was already active there (i.e. Motion is already on). An event with
+        no id is not tracked."""
+        with controller["motion_lock"]:
+            sources = controller["motion_sources"].setdefault(cam_id, set())
+            others = bool(sources - {event_id})
+            if event_id:
+                sources.add(event_id)
+            return others
+
+    def _motion_source_remove(self, controller, cam_id, event_id):
+        """Drop an ended event (unknown ids are fine). Returns how many
+        events are still active on the camera."""
+        with controller["motion_lock"]:
+            sources = controller["motion_sources"].get(cam_id)
+            if not sources:
+                controller["motion_sources"].pop(cam_id, None)
+                return 0
+            sources.discard(event_id)
+            if not sources:
+                del controller["motion_sources"][cam_id]
+            return len(sources)
+
+    def _motion_cam_mark(self, controller, cam_id):
+        with controller["motion_lock"]:
+            controller["smart_motion_cams"].add(cam_id)
+
+    def _motion_cam_owed_off(self, controller, cam_id, discard=False):
+        """True if cam_id is owed a Motion off (see smart_motion_cams)."""
+        with controller["motion_lock"]:
+            owed = cam_id in controller["smart_motion_cams"]
+            if discard:
+                controller["smart_motion_cams"].discard(cam_id)
+            return owed
+
     def _on_protect_events_ws(self, controller_id, message):
         """Handle Protect Integration API event stream (motion, smart detect, doorbell).
 
@@ -5715,21 +5789,29 @@ class Plugin(indigo.PluginBase):
                     if is_new_event:
                         if event_id:
                             active_events.add(event_id)
-                        states.append({"key": "motionDetected", "value": True})
-                        # uiValue matches the same Detected/Clear
-                        # convention used for general-purpose Protect
-                        # sensors (3.11.0) - the camera is being used as a
-                        # motion sensor, same idea.
-                        states.append({"key": "onOffState", "value": True, "uiValue": "Detected"})
-                        states.append({"key": "lastMotion", "value": now_str})
-                        self._fire_trigger("motionDetected", dev)
+                        # Tracked whatever the setting; only consulted when on.
+                        motion_already_on = self._motion_source_add(controller, cam_id, event_id)
+                        if not (motion_already_on and self._smart_detect_as_motion_enabled(controller)):
+                            states.append({"key": "motionDetected", "value": True})
+                            # uiValue matches the same Detected/Clear
+                            # convention used for general-purpose Protect
+                            # sensors (3.11.0) - the camera is being used as a
+                            # motion sensor, same idea.
+                            states.append({"key": "onOffState", "value": True, "uiValue": "Detected"})
+                            states.append({"key": "lastMotion", "value": now_str})
+                            self._fire_trigger("motionDetected", dev)
                     # else: interim "still active" update - state is
                     # already correct, nothing to do
                 else:  # motion end
                     if event_id:
                         active_events.discard(event_id)
-                    states.append({"key": "motionDetected", "value": False})
-                    states.append({"key": "onOffState", "value": False, "uiValue": "Clear"})
+                    remaining = self._motion_source_remove(controller, cam_id, event_id)
+                    if remaining and self._smart_detect_as_motion_enabled(controller):
+                        self._motion_cam_mark(controller, cam_id)  # off withheld: owed later
+                    else:
+                        self._motion_cam_owed_off(controller, cam_id, discard=True)
+                        states.append({"key": "motionDetected", "value": False})
+                        states.append({"key": "onOffState", "value": False, "uiValue": "Clear"})
 
             elif evt_type in ("smartDetectZone", "smartDetectLine", "smartDetectLoiterZone"):
                 detect_types = event.get("smartDetectTypes", []) or []
@@ -5742,6 +5824,24 @@ class Plugin(indigo.PluginBase):
                             active_events.add(event_id)
                         else:
                             active_events.discard(event_id)
+                    # "Smart detections count as motion" (opt-in): ANY smart
+                    # event counts, whatever its types. Tracking is kept
+                    # regardless; the setting is only read here, and the
+                    # motion entries are appended after the person/vehicle/
+                    # package ones below.
+                    motion_change = None   # True = turn Motion on, False = off
+                    if is_active:
+                        if not self._motion_source_add(controller, cam_id, event_id) \
+                                and self._smart_detect_as_motion_enabled(controller):
+                            motion_change = True
+                    elif not self._motion_source_remove(controller, cam_id, event_id):
+                        # Off if the setting is on, or Motion is owed an off
+                        # (it was switched on while the setting was on, which
+                        # has since been unticked). Setting never enabled =
+                        # set always empty = no motion writes at all.
+                        if self._smart_detect_as_motion_enabled(controller) \
+                                or self._motion_cam_owed_off(controller, cam_id, discard=True):
+                            motion_change = False
                     if "person" in detect_types:
                         states.append({"key": "personDetected", "value": is_active})
                         if is_active:
@@ -5755,6 +5855,16 @@ class Plugin(indigo.PluginBase):
                         states.append({"key": "packageDetected", "value": is_active})
                         if is_active:
                             self._fire_trigger("packageDetected", dev)
+                    if motion_change is True:
+                        self._motion_cam_mark(controller, cam_id)
+                        states.append({"key": "motionDetected", "value": True})
+                        states.append({"key": "onOffState", "value": True, "uiValue": "Detected"})
+                        states.append({"key": "lastMotion", "value": now_str})
+                        self._fire_trigger("motionDetected", dev)
+                    elif motion_change is False:
+                        self._motion_cam_owed_off(controller, cam_id, discard=True)
+                        states.append({"key": "motionDetected", "value": False})
+                        states.append({"key": "onOffState", "value": False, "uiValue": "Clear"})
 
             elif evt_type == "smartAudioDetect":
                 # Confirmed official event (3.12.8) - same microphone every
@@ -5948,20 +6058,28 @@ class Plugin(indigo.PluginBase):
                 if is_new_event:
                     if event_id:
                         active_events.add(event_id)
-                    states.append({"key": "motionDetected", "value": True})
-                    # Same Detected/Clear convention as the official-WS
-                    # handler and the general-purpose Protect sensors
-                    # (3.11.0) - consistent regardless of which path is
-                    # currently driving this camera's motion state.
-                    states.append({"key": "onOffState", "value": True, "uiValue": "Detected"})
-                    states.append({"key": "lastMotion", "value": now_str})
-                    self._fire_trigger("motionDetected", dev)
+                    # Tracked whatever the setting; only consulted when on.
+                    motion_already_on = self._motion_source_add(controller, cam_id, event_id)
+                    if not (motion_already_on and self._smart_detect_as_motion_enabled(controller)):
+                        states.append({"key": "motionDetected", "value": True})
+                        # Same Detected/Clear convention as the official-WS
+                        # handler and the general-purpose Protect sensors
+                        # (3.11.0) - consistent regardless of which path is
+                        # currently driving this camera's motion state.
+                        states.append({"key": "onOffState", "value": True, "uiValue": "Detected"})
+                        states.append({"key": "lastMotion", "value": now_str})
+                        self._fire_trigger("motionDetected", dev)
                 # else: interim "still active" update - nothing to do
             else:
                 if event_id:
                     active_events.discard(event_id)
-                states.append({"key": "motionDetected", "value": False})
-                states.append({"key": "onOffState", "value": False, "uiValue": "Clear"})
+                remaining = self._motion_source_remove(controller, cam_id, event_id)
+                if remaining and self._smart_detect_as_motion_enabled(controller):
+                    self._motion_cam_mark(controller, cam_id)  # off withheld: owed later
+                else:
+                    self._motion_cam_owed_off(controller, cam_id, discard=True)
+                    states.append({"key": "motionDetected", "value": False})
+                    states.append({"key": "onOffState", "value": False, "uiValue": "Clear"})
 
             # Written before the mirror call below, which reads
             # dev.states afterward and needs it already up to date.
@@ -8086,7 +8204,7 @@ class Plugin(indigo.PluginBase):
     }
 
     # Fields the dialog writes back that must not restart the controller.
-    _NO_RESTART_PROPS = ("createFolderId", "createResult")
+    _NO_RESTART_PROPS = ("createFolderId", "createResult", "smartDetectAsMotion")
 
     def didDeviceCommPropertyChange(self, origDev, newDev):
         if origDev.deviceTypeId != "unifiController":

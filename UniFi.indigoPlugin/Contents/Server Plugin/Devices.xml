@@ -37,6 +37,12 @@
 			<Field id="label_protect_help" type="label" fontSize="small" alignWithControl="true">
 				<Label>Protect on a separate NVR is set up as a second Controller device with Network unticked.</Label>
 			</Field>
+			<Field id="smartDetectAsMotion" type="checkbox" defaultValue="false" visibleBindingId="enableProtect" visibleBindingValue="true">
+				<Label>Smart detections count as motion:</Label>
+			</Field>
+			<Field id="label_smart_motion_help" type="label" fontSize="small" alignWithControl="true" visibleBindingId="enableProtect" visibleBindingValue="true">
+				<Label>When ticked, any smart detection (person, vehicle, package, animal and so on) also turns the camera's Motion state on (and fires the Motion trigger once), and Motion stays on until every active event on that camera has ended. Leave unticked to keep Motion for plain motion events only.</Label>
+			</Field>
 			<Field id="enableAccess" type="checkbox" defaultValue="false">
 				<Label>Enable UniFi Access:</Label>
 			</Field>
